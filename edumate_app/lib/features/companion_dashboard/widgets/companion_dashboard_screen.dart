@@ -1,423 +1,768 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:file_picker/file_picker.dart';
 import '../../../core/constants/app_colors.dart';
-import '../../../core/localization/app_strings.dart';
+import '../../../core/theme/accessible_theme.dart';
+import '../../ai_tutor/services/ai_tutor_client.dart';
 import '../../character/controllers/character_controller.dart';
 import '../../character/models/character_state.dart';
-import '../../character/widgets/animated_companion_canvas.dart';
+import '../../character/widgets/mascot_motion_stage.dart';
 import '../../perception/models/lesson_content.dart';
+import '../../perception/services/content_recognition_service.dart';
 import '../../perception/services/content_perception_service.dart';
-import '../../ai_tutor/services/ai_tutor_client.dart';
 
 class CompanionDashboardScreen extends StatefulWidget {
-  final VoidCallback onToggleTheme;
-  final bool isHighContrast;
-  final VoidCallback onToggleLanguage;
   final bool isArabic;
+  final String mascotName;
+  final Color mascotColor;
+  final String mascotCharacterId;
+  final bool captionsEnabled;
+  final bool animate;
+  final bool screenReadingConsent;
+  final int learningLevel;
+  final LessonContent currentLesson;
+  final MascotAnimationController controller;
+  final ValueChanged<LessonContent> onScannedLesson;
+  final VoidCallback onExplanation;
+  final VoidCallback onHint;
+  final ValueChanged<bool> onAnswerEvaluated;
+  final VoidCallback onOpenLibrary;
+  final String backendBaseUrl;
+  final bool offlineDemoMode;
 
   const CompanionDashboardScreen({
     super.key,
-    required this.onToggleTheme,
-    required this.isHighContrast,
-    required this.onToggleLanguage,
     required this.isArabic,
+    required this.mascotName,
+    required this.mascotColor,
+    this.mascotCharacterId = 'adventurer',
+    required this.captionsEnabled,
+    required this.animate,
+    required this.screenReadingConsent,
+    required this.learningLevel,
+    required this.currentLesson,
+    required this.controller,
+    required this.onScannedLesson,
+    required this.onExplanation,
+    required this.onHint,
+    required this.onAnswerEvaluated,
+    required this.onOpenLibrary,
+    this.backendBaseUrl = '',
+    this.offlineDemoMode = false,
   });
 
   @override
-  State<CompanionDashboardScreen> createState() => _CompanionDashboardScreenState();
+  State<CompanionDashboardScreen> createState() =>
+      _CompanionDashboardScreenState();
 }
 
 class _CompanionDashboardScreenState extends State<CompanionDashboardScreen> {
-  final CharacterController _charCtrl = CharacterController();
-  final ContentPerceptionService _perceptionService = ContentPerceptionService();
-  final AiTutorClient _aiClient = AiTutorClient();
-
-  LessonContent _currentLesson = LessonContent.sample();
-  bool _isFloatingMode = false;
-  Offset _floatingPosition = const Offset(100, 150);
-  final TextEditingController _answerCtrl = TextEditingController();
-
-  AppStrings get strings => AppStrings(isArabic: widget.isArabic);
+  late final AiTutorClient _aiClient;
+  final ContentPerceptionService _perceptionService =
+      ContentPerceptionService();
+  final TextEditingController _answerController = TextEditingController();
+  final TextEditingController _questionController = TextEditingController();
+  bool _isBusy = false;
+  String? _selectedText;
 
   @override
   void initState() {
     super.initState();
-    _charCtrl.addListener(() {
-      if (mounted) setState(() {});
-    });
+    _aiClient = AiTutorClient(
+      backendBaseUrl: widget.backendBaseUrl.isNotEmpty ? widget.backendBaseUrl : null,
+    );
+  }
+
+  bool get _isArabic => widget.isArabic;
+  String get _lessonFocus {
+    final selectedBlock = widget.currentLesson.blocks.isNotEmpty
+        ? widget.currentLesson.blocks.first.text
+        : widget.currentLesson.fullText;
+    return (_selectedText ?? selectedBlock).trim();
   }
 
   @override
   void dispose() {
-    _charCtrl.dispose();
-    _answerCtrl.dispose();
+    _answerController.dispose();
+    _questionController.dispose();
+    _aiClient.close();
     super.dispose();
   }
 
-  // Action: User explicitly initiates reading lesson
-  Future<void> _handleReadScreen() async {
-    _charCtrl.setState(
-      CharacterState.thinking,
-      speechMessage: widget.isArabic ? 'أفحص النص بعناية... 🔍' : 'Scanning text carefully... 🔍',
-    );
+  @override
+  void didUpdateWidget(covariant CompanionDashboardScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.currentLesson != widget.currentLesson) {
+      _selectedText = null;
+    }
+  }
 
-    final scanned = await _perceptionService.captureAndExtractScreenContent(
-      userExplicitConsentGranted: true,
-    );
-
-    if (scanned != null) {
-      setState(() {
-        _currentLesson = scanned;
-      });
-      _charCtrl.speak(
-        widget.isArabic
-            ? 'وجدت درساً رائعاً عن "${scanned.title}"! هل تحب أن أشرحه لك؟ 📖'
-            : 'Found a great lesson: "${scanned.title}"! Shall I explain it? 📖',
-        state: CharacterState.talking,
+  Future<void> _selectContentFile() async {
+    if (_isBusy) return;
+    setState(() => _isBusy = true);
+    try {
+      final selection = await FilePicker.platform.pickFiles(
+        type: FileType.any,
+        withData: true,
       );
+      if (selection == null || selection.files.isEmpty) return;
+
+      final file = selection.files.single;
+      final bytes = file.bytes;
+      if (bytes == null || bytes.isEmpty) {
+        _showTutorFailure(
+          _isArabic
+              ? 'تعذّر قراءة الملف المحدد. جرّب ملفاً آخر أو انسخ النص والصقه.'
+              : 'Could not read the selected file. Try another one or paste the text.',
+        );
+        return;
+      }
+
+      final extension = (file.extension ?? '').toLowerCase();
+      const textExts = {
+        'txt', 'md', 'csv', 'json', 'xml', 'html', 'htm', 'rtf', 'log', 'yaml', 'yml',
+      };
+      const imageExts = {'png', 'jpg', 'jpeg', 'webp', 'bmp', 'gif', 'heic', 'heif'};
+      final LessonContent lesson;
+      if (extension == 'pdf') {
+        lesson = await _perceptionService.extractPdf(
+          fileName: file.name,
+          bytes: bytes,
+        );
+      } else if (imageExts.contains(extension)) {
+        lesson = await _perceptionService.extractImage(
+          fileName: file.name,
+          bytes: bytes,
+        );
+      } else if (textExts.contains(extension)) {
+        lesson = await _perceptionService.extractPlainText(
+          fileName: file.name,
+          bytes: bytes,
+        );
+      } else {
+        // Best-effort: try to read as text for many other formats (e.g. code,
+        // subtitles). Complex binaries like DOCX/PPTX need export to PDF/image.
+        try {
+          lesson = await _perceptionService.extractPlainText(
+            fileName: file.name,
+            bytes: bytes,
+          );
+        } on ContentRecognitionException {
+          throw ContentRecognitionException(
+            _isArabic
+                ? 'تعذّر استخراج نص قابل للقراءة من هذا الملف ($extension). الأنواع المدعومة مباشرة: PDF، صور (png/jpg/webp/bmp/gif)، وملفات نصية. لملفات Word/PowerPoint/Excel صدّرها كـ PDF أو صورة واضحة ثم ارفعها.'
+                : 'Could not extract readable text from this file ($extension). Directly supported: PDF, images (png/jpg/webp/bmp/gif), and text files. For Word/PowerPoint/Excel, export as PDF or a clear image and upload it.',
+          );
+        }
+      }
+      if (!mounted) return;
+      widget.onScannedLesson(lesson);
+      setState(() => _selectedText = null);
+    } on ContentRecognitionException catch (error) {
+      if (mounted) _showTutorFailure(error.message);
+    } catch (error) {
+      if (mounted) {
+        _showTutorFailure(
+          _isArabic
+              ? 'تعذّر استخراج النص: $error'
+              : 'Text extraction failed: $error',
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _isBusy = false);
     }
   }
 
-  // Action: Explain lesson
-  Future<void> _handleExplainLesson() async {
-    _charCtrl.setState(CharacterState.thinking);
-    final response = await _aiClient.requestExplanation(
-      lessonText: _currentLesson.fullText,
-      selectedText: _currentLesson.blocks.isNotEmpty ? _currentLesson.blocks.first.text : null,
-      mistakeCount: _charCtrl.consecutiveMistakes,
-    );
-    _charCtrl.setState(
-      response.characterAction,
-      speechMessage: response.speechTextAr,
-    );
-  }
-
-  // Action: Request scaffolding hint
-  Future<void> _handleRequestHint() async {
-    final response = await _aiClient.requestHint(
-      lessonText: _currentLesson.fullText,
-      exercisePrompt: 'كيف تتكون السحب؟',
-      mistakeCount: _charCtrl.consecutiveMistakes,
-    );
-    _charCtrl.provideHint(response.speechTextAr);
-  }
-
-  // Action: Evaluate answer
-  Future<void> _handleCheckAnswer() async {
-    final answer = _answerCtrl.text.trim();
-    if (answer.isEmpty) return;
-
-    final response = await _aiClient.evaluateAnswer(
-      lessonText: _currentLesson.fullText,
-      exercisePrompt: 'كيف تتكون السحب؟',
-      childAnswer: answer,
-      mistakeCount: _charCtrl.consecutiveMistakes,
-    );
-
-    if (response.characterAction == CharacterState.celebrating) {
-      _charCtrl.celebrate();
-    } else {
-      _charCtrl.reportMistake();
-      _charCtrl.speak(response.speechTextAr, state: response.characterAction);
+  Future<void> _captureScreenRegion() async {
+    if (_isBusy) return;
+    if (!_perceptionService.canCaptureScreenRegion) {
+      final isAndroid =
+          !kIsWeb && Theme.of(context).platform == TargetPlatform.android;
+      _showTutorFailure(
+        _isArabic
+            ? (isAndroid
+                ? 'قراءة نص الشاشة غير متاحة حالياً على هذا الجهاز/الإصدار (قد تكون خاصية التعرف على النص غير مدعومة). جرّب رفع صورة واضحة أو ملف PDF/نصي بدلاً من ذلك.'
+                : 'قراءة نص الشاشة غير متاحة على هذا الجهاز الآن. جرّب رفع صورة واضحة أو ملف PDF/نصي بدلاً من ذلك.')
+            : (isAndroid
+                ? 'Screen text reading is not available on this device/build right now (text recognition may be unsupported). Try uploading a clear image, a PDF, or a text file instead.'
+                : 'Screen text reading is unavailable on this device right now. Try uploading a clear image, a PDF, or a text file instead.'),
+      );
+      return;
     }
+    if (!widget.screenReadingConsent) {
+      _showTutorFailure(
+        _isArabic
+            ? 'فعّل إذن القراءة عند الطلب من إعدادات الخصوصية أولاً.'
+            : 'Enable on-demand screen reading in Privacy settings first.',
+      );
+      return;
+    }
+    final isAndroid =
+        !kIsWeb && Theme.of(context).platform == TargetPlatform.android;
+    final consent = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text(
+          _isArabic
+              ? (isAndroid ? 'قراءة من الشاشة' : 'التقاط جزء من الشاشة')
+              : (isAndroid ? 'Read from screen' : 'Capture a screen region'),
+        ),
+        content: Text(
+          _isArabic
+              ? (isAndroid
+                  ? 'بعد موافقتك سيظهر طلب نظام أندرويد لمشاركة الشاشة مرة واحدة. عند الموافقة نلتقط لقطة للشاشة الحالية فقط لاستخراج النص التعليمي ثم نُغلق الالتقاط. لا نراقب التطبيقات ولا نسجّل باستمرار.\n\nمهم: بعض التطبيقات (مثل البنوك أو مشغلات الفيديو المحمية) قد تمنع الالتقاط أو تظهر شاشة سوداء. لنتيجة أفضل اجعل النص كبيراً وواضحاً على الشاشة.'
+                  : 'بعد موافقتك، سيبدأ EduMate أداة النظام لتحديد منطقة واحدة؛ وقد يطلب النظام إذناً إضافياً. لن نراقب التطبيقات. تُستخدم الصورة مؤقتاً لاستخراج النص ثم تُحذف. قد تمنع بعض التطبيقات الالتقاط.')
+              : (isAndroid
+                  ? 'After you agree, Android will show a one-time screen sharing prompt. If you approve, we capture a single snapshot of the current screen to extract lesson text and then stop. We do not monitor apps or keep a continuous recording.\n\nImportant: some apps (e.g. banking or protected video players) may block capture or show a black screen. For best results, keep the text large and clear on screen.'
+                  : 'After you agree, EduMate will open the system region selector; the operating system may ask for additional permission. We will not monitor apps. The image is used temporarily for OCR and then deleted. Some apps may block capture.'),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: Text(_isArabic ? 'إلغاء' : 'Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: Text(_isArabic ? 'متابعة' : 'Continue'),
+          ),
+        ],
+      ),
+    );
+    if (consent != true || !mounted) return;
+
+    setState(() => _isBusy = true);
+    try {
+      final lesson = await _perceptionService.captureAndExtractScreenContent(
+        userExplicitConsentGranted: true,
+      );
+      if (!mounted) return;
+      widget.onScannedLesson(lesson);
+      setState(() => _selectedText = null);
+      widget.controller.setState(
+        CharacterState.celebrating,
+        speechMessage: _isArabic
+            ? 'تمام يا بطل! قدرت أقرأ اللي على الشاشة، يلا نشتغل عليه.'
+            : 'Great! I read what’s on the screen. Let’s work on it.',
+      );
+    } on ContentRecognitionException catch (error) {
+      if (mounted) _showTutorFailure(error.message);
+    } catch (error) {
+      if (mounted) {
+        _showTutorFailure(
+          _isArabic
+              ? 'تعذّر التقاط/قراءة الشاشة: $error. جرّب صورة أوضح أو ارفع ملفاً بدلاً من ذلك.'
+              : 'Could not capture/read the screen: $error. Try a clearer image or upload a file instead.',
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _isBusy = false);
+    }
+  }
+
+  void _clearRecognizedContent() {
+    _perceptionService.clearExtractedContent();
+    widget.onScannedLesson(
+      LessonContent(
+        title: _isArabic ? 'لا يوجد محتوى محدد' : 'No content selected',
+        fullText: '',
+        capturedAt: DateTime.now(),
+        isUserPermissionGranted: false,
+      ),
+    );
+    setState(() => _selectedText = null);
+  }
+
+  Future<void> _explainLesson() async {
+    if (!mounted || _isBusy || widget.currentLesson.fullText.trim().isEmpty) {
+      return;
+    }
+    setState(() => _isBusy = true);
+    widget.controller.setState(
+      CharacterState.thinking,
+      speechMessage: _isArabic
+          ? 'ثانية يا بطل، بفكّر في الدرس وبجهّزلك الشرح...'
+          : 'Putting the idea together...',
+    );
+    try {
+      final response = await _aiClient.requestExplanation(
+        lessonText: widget.currentLesson.fullText,
+        selectedText: _selectedText ??
+            (widget.currentLesson.blocks.isNotEmpty
+                ? widget.currentLesson.blocks.first.text
+                : widget.currentLesson.fullText),
+        mistakeCount: widget.controller.consecutiveMistakes,
+        learningLevel: widget.learningLevel,
+      );
+      if (!mounted) return;
+      widget.controller.setState(
+        response.characterAction,
+        speechMessage: response.speechTextAr,
+      );
+      widget.onExplanation();
+    } on TutorServiceException catch (error) {
+      if (mounted) _showTutorFailure(error.message);
+    } finally {
+      if (mounted) setState(() => _isBusy = false);
+    }
+  }
+
+  Future<void> _askAboutLesson() async {
+    final question = _questionController.text.trim();
+    if (question.isEmpty ||
+        _isBusy ||
+        widget.currentLesson.fullText.trim().isEmpty) {
+      return;
+    }
+
+    setState(() => _isBusy = true);
+    widget.controller.setState(
+      CharacterState.thinking,
+      speechMessage: _isArabic
+          ? 'تمام، سيبني أفكّر في سؤالك شوية...'
+          : 'Thinking about your question...',
+    );
+    try {
+      final response = await _aiClient.requestExplanation(
+        lessonText: widget.currentLesson.fullText,
+        selectedText: _selectedText,
+        childQuestion: question,
+        mistakeCount: widget.controller.consecutiveMistakes,
+        learningLevel: widget.learningLevel,
+      );
+      if (!mounted) return;
+      widget.controller.setState(
+        response.characterAction,
+        speechMessage: response.speechTextAr,
+      );
+    } on TutorServiceException catch (error) {
+      if (mounted) _showTutorFailure(error.message);
+    } finally {
+      if (mounted) setState(() => _isBusy = false);
+    }
+  }
+
+  Future<void> _requestHint() async {
+    if (_isBusy || widget.currentLesson.fullText.trim().isEmpty) return;
+    setState(() => _isBusy = true);
+    widget.controller.setState(
+      CharacterState.thinking,
+      speechMessage: _isArabic
+          ? 'لحظة، هطلّعلك تلميح يساعدك...'
+          : 'Getting a hint for you...',
+    );
+    try {
+      final response = await _aiClient.requestHint(
+        lessonText: widget.currentLesson.fullText,
+        exercisePrompt: _isArabic
+            ? 'ساعدني على فهم هذا الجزء من الدرس: $_lessonFocus'
+            : 'Help me understand this part of the lesson: $_lessonFocus',
+        mistakeCount: widget.controller.consecutiveMistakes,
+        learningLevel: widget.learningLevel,
+      );
+      if (!mounted) return;
+      widget.controller.setState(
+        response.characterAction,
+        speechMessage: response.speechTextAr,
+      );
+      widget.onHint();
+    } on TutorServiceException catch (error) {
+      if (mounted) _showTutorFailure(error.message);
+    } finally {
+      if (mounted) setState(() => _isBusy = false);
+    }
+  }
+
+  Future<void> _checkAnswer() async {
+    final answer = _answerController.text.trim();
+    if (answer.isEmpty ||
+        _isBusy ||
+        widget.currentLesson.fullText.trim().isEmpty) {
+      return;
+    }
+
+    setState(() => _isBusy = true);
+    widget.controller.setState(
+      CharacterState.thinking,
+      speechMessage: _isArabic
+          ? 'خليني أشوف إجابتك وأفكّر فيها...'
+          : 'Checking your answer...',
+    );
+    try {
+      final response = await _aiClient.evaluateAnswer(
+        lessonText: widget.currentLesson.fullText,
+        exercisePrompt: _isArabic
+            ? 'أجب عن هذا الجزء من الدرس: $_lessonFocus'
+            : 'Answer about this part of the lesson: $_lessonFocus',
+        childAnswer: answer,
+        mistakeCount: widget.controller.consecutiveMistakes,
+        learningLevel: widget.learningLevel,
+      );
+      if (!mounted) return;
+      if (response.isOutOfScope) {
+        widget.controller.speak(response.speechTextAr);
+        return;
+      }
+      final isCorrect = response.characterAction == CharacterState.celebrating;
+      if (isCorrect) {
+        widget.controller.celebrate();
+      } else {
+        widget.controller.reportMistake();
+        widget.controller.speak(
+          response.speechTextAr,
+          state: response.characterAction,
+        );
+      }
+      widget.onAnswerEvaluated(isCorrect);
+    } on TutorServiceException catch (error) {
+      if (mounted) _showTutorFailure(error.message);
+    } finally {
+      if (mounted) setState(() => _isBusy = false);
+    }
+  }
+
+  void _showTutorFailure(String message) {
+    // Let the mascot say the problem out loud too, so a failed request still
+    // gives audible feedback instead of a silent snackbar.
+    widget.controller.setState(
+      CharacterState.encouraging,
+      speechMessage: message,
+    );
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(SnackBar(content: Text(message)));
   }
 
   @override
   Widget build(BuildContext context) {
-    return Scaffold(
-      appBar: AppBar(
-        title: Text(strings.appName),
-        backgroundColor: widget.isHighContrast ? AppColors.highContrastSurface : AppColors.primary,
-        foregroundColor: Colors.white,
-        actions: [
-          // Language Switcher
-          TextButton.icon(
-            onPressed: widget.onToggleLanguage,
-            icon: const Icon(Icons.language, color: Colors.white),
-            label: Text(
-              strings.languageSwitch,
-              style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold),
-            ),
+    final greeting = _isArabic ? 'أهلاً بك، جاهز نتعلّم؟' : 'Ready to learn?';
+    return SingleChildScrollView(
+      padding: const EdgeInsets.fromLTRB(20, 10, 20, 110),
+      child: Center(
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 880),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              _buildWelcomeCard(greeting),
+              const SizedBox(height: 16),
+              _buildPrivacyNotice(),
+              const SizedBox(height: 16),
+              _buildLessonCard(),
+              const SizedBox(height: 16),
+              _buildPracticeCard(),
+              const SizedBox(height: 16),
+              _buildCharacterStates(),
+              const SizedBox(height: 12),
+              TextButton.icon(
+                onPressed: widget.onOpenLibrary,
+                icon: const Icon(Icons.auto_stories_rounded),
+                label: Text(
+                  _isArabic ? 'استكشف بقية الدروس' : 'Explore more lessons',
+                ),
+              ),
+            ],
           ),
-          // High Contrast Toggle
-          IconButton(
-            tooltip: strings.highContrast,
-            onPressed: widget.onToggleTheme,
-            icon: Icon(
-              widget.isHighContrast ? Icons.brightness_7 : Icons.contrast,
-              color: Colors.white,
-            ),
-          ),
-        ],
+        ),
       ),
-      body: Stack(
-        children: [
-          // Main Educational Content & Controls Area
-          SingleChildScrollView(
-            padding: const EdgeInsets.all(20),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                // Privacy Banner
-                _buildPrivacyNotice(),
+    );
+  }
 
-                const SizedBox(height: 16),
-
-                // Character Presentation Card (Inside EduMate)
-                if (!_isFloatingMode) _buildCompanionHeroSection(),
-
-                const SizedBox(height: 20),
-
-                // Character States Behavior Test Strip
-                _buildCharacterStateBar(),
-
-                const SizedBox(height: 20),
-
-                // Lesson Content Card
-                _buildLessonCard(),
-
-                const SizedBox(height: 20),
-
-                // Student Interactive Practice Section
-                _buildPracticeSection(),
-
-                const SizedBox(height: 30),
-
-                // Floating Overlay Simulation Switch
-                _buildFloatingToggleCard(),
-              ],
-            ),
-          ),
-
-          // Draggable Floating Overlay Simulation
-          if (_isFloatingMode)
-            Positioned(
-              left: _floatingPosition.dx,
-              top: _floatingPosition.dy,
-              child: GestureDetector(
-                onPanUpdate: (details) {
-                  setState(() {
-                    _floatingPosition += details.delta;
-                  });
-                },
-                child: Material(
-                  elevation: 12,
-                  color: Colors.transparent,
-                  borderRadius: BorderRadius.circular(24),
-                  child: Container(
-                    decoration: BoxDecoration(
-                      color: Colors.white.withOpacity(0.95),
-                      borderRadius: BorderRadius.circular(24),
-                      border: Border.all(color: AppColors.primary, width: 2.5),
-                    ),
-                    padding: const EdgeInsets.all(12),
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            const Icon(Icons.drag_indicator, size: 20, color: Colors.grey),
-                            const SizedBox(width: 4),
-                            Text(
-                              strings.characterName,
-                              style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13),
-                            ),
-                            const SizedBox(width: 12),
-                            IconButton(
-                              icon: const Icon(Icons.close, size: 18),
-                              onPressed: () => setState(() => _isFloatingMode = false),
-                              padding: EdgeInsets.zero,
-                              constraints: const BoxConstraints(),
-                            ),
-                          ],
-                        ),
-                        AnimatedCompanionCanvas(
-                          size: 130,
-                          state: _charCtrl.currentState,
-                          speechText: _charCtrl.currentSpeech,
-                          pointingTarget: _charCtrl.pointingTarget,
-                          onTap: () {
-                            _charCtrl.speak(
-                              widget.isArabic ? 'أنا هنا معك! اسألني عن أي نقطة 🌟' : 'I am here with you! Ask me anytime 🌟',
-                            );
-                          },
-                        ),
-                      ],
-                    ),
+  Widget _buildWelcomeCard(String greeting) {
+    return Container(
+      padding: const EdgeInsets.all(20),
+      decoration: BoxDecoration(
+        gradient: LinearGradient(
+          colors: AccessibleTheme.isHighContrast(context)
+              ? const [
+                  AppColors.highContrastSurface,
+                  AppColors.highContrastBackground,
+                ]
+              : const [Color(0xFFDDF2FF), Color(0xFFF4FAFF)],
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+        ),
+        borderRadius: BorderRadius.circular(30),
+        border: AccessibleTheme.isHighContrast(context)
+            ? Border.all(color: AppColors.highContrastAccent, width: 2)
+            : null,
+      ),
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          final compact = constraints.maxWidth < 560;
+          final mascot = MascotMotionStage(
+            controller: widget.controller,
+            width: compact ? constraints.maxWidth : 250,
+            height: compact ? 290 : 300,
+            mascotSize: compact ? 132 : 158,
+            mascotColor: widget.mascotColor,
+            characterId: widget.mascotCharacterId,
+            showCaption: widget.captionsEnabled,
+            animate: widget.animate,
+          );
+          final copy = Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Container(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                decoration: BoxDecoration(
+                  color: AccessibleTheme.isHighContrast(context)
+                      ? AppColors.highContrastBackground
+                      : Colors.white.withOpacity(0.82),
+                  borderRadius: BorderRadius.circular(20),
+                  border: AccessibleTheme.isHighContrast(context)
+                      ? Border.all(color: AppColors.highContrastAccent)
+                      : null,
+                ),
+                child: Text(
+                  _isArabic ? 'رفيقك في التعلّم' : 'Your learning buddy',
+                  style: TextStyle(
+                    color: AccessibleTheme.isHighContrast(context)
+                        ? AppColors.highContrastText
+                        : AppColors.primaryDark,
+                    fontWeight: FontWeight.w800,
                   ),
                 ),
               ),
-            ),
-        ],
+              const SizedBox(height: 12),
+              Text(
+                greeting,
+                style: Theme.of(context)
+                    .textTheme
+                    .headlineSmall
+                    ?.copyWith(fontWeight: FontWeight.w900),
+              ),
+              const SizedBox(height: 6),
+              Text(
+                _isArabic
+                    ? 'أنا ${widget.mascotName}. نأخذ الدرس خطوة صغيرة في كل مرة.'
+                    : 'I’m ${widget.mascotName}. Let’s take one small step at a time.',
+                style: Theme.of(context).textTheme.bodyLarge,
+              ),
+            ],
+          );
+          return compact
+              ? Column(
+                  children: [
+                    mascot,
+                    const SizedBox(height: 10),
+                    Align(
+                      alignment: AlignmentDirectional.centerStart,
+                      child: copy,
+                    ),
+                  ],
+                )
+              : Row(
+                  children: [
+                    Expanded(child: copy),
+                    const SizedBox(width: 8),
+                    mascot,
+                  ],
+                );
+        },
       ),
     );
   }
 
   Widget _buildPrivacyNotice() {
+    final highContrast = AccessibleTheme.isHighContrast(context);
     return Container(
       padding: const EdgeInsets.all(14),
       decoration: BoxDecoration(
-        color: const Color(0xFFE8F5E9),
-        borderRadius: BorderRadius.circular(14),
-        border: Border.all(color: AppColors.success.withOpacity(0.5)),
+        color: AccessibleTheme.positiveSurface(context),
+        borderRadius: BorderRadius.circular(18),
+        border: highContrast
+            ? Border.all(color: AppColors.highContrastAccent, width: 2)
+            : null,
       ),
-      child: Row(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          const Icon(Icons.security, color: AppColors.success),
-          const SizedBox(width: 12),
-          Expanded(
-            child: Text(
-              strings.privacyBanner,
-              style: const TextStyle(
-                color: Color(0xFF1B5E20),
-                fontWeight: FontWeight.bold,
-                fontSize: 13.5,
+          Row(
+            children: [
+              Icon(
+                Icons.shield_rounded,
+                color: highContrast
+                    ? AppColors.highContrastAccent
+                    : AppColors.success,
               ),
-            ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Text(
+                  _isArabic
+                      ? 'خصوصيتك أولاً: لا يوجد تسجيل مستمر. القراءة تتم بطلبك فقط.'
+                      : 'Privacy first: no continuous recording. Reading starts only when you ask.',
+                  style: Theme.of(context)
+                      .textTheme
+                      .bodyMedium
+                      ?.copyWith(fontWeight: FontWeight.w700),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 12),
+          // Buttons get a full row so the privacy text is never squeezed into
+          // single-letter lines on a phone.
+          Wrap(
+            spacing: 10,
+            runSpacing: 10,
+            children: [
+              FilledButton.icon(
+                onPressed: _isBusy ? null : _selectContentFile,
+                icon: const Icon(Icons.upload_file_rounded, size: 18),
+                label: Text(_isArabic ? 'رفع ملف' : 'Upload file'),
+              ),
+              Tooltip(
+                message: _isArabic
+                    ? 'يلتقط لقطة للشاشة الحالية (بعد موافقة النظام) لاستخراج النص. بعض التطبيقات المحمية قد تمنع الالتقاط.'
+                    : 'Captures a snapshot of the current screen (after system permission) to extract text. Some protected apps may block capture.',
+                child: OutlinedButton.icon(
+                  onPressed: _isBusy ? null : _captureScreenRegion,
+                  icon: const Icon(Icons.crop_free_rounded, size: 18),
+                  label: Text(_isArabic ? 'من الشاشة' : 'From screen'),
+                ),
+              ),
+            ],
           ),
         ],
-      ),
-    );
-  }
-
-  Widget _buildCompanionHeroSection() {
-    return Card(
-      elevation: 4,
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(24)),
-      child: Padding(
-        padding: const EdgeInsets.symmetric(vertical: 20, horizontal: 16),
-        child: Column(
-          children: [
-            AnimatedCompanionCanvas(
-              size: 180,
-              state: _charCtrl.currentState,
-              speechText: _charCtrl.currentSpeech,
-              pointingTarget: _charCtrl.pointingTarget,
-              onTap: () {
-                _charCtrl.celebrate();
-              },
-            ),
-            const SizedBox(height: 12),
-            Text(
-              strings.characterName,
-              style: const TextStyle(
-                fontSize: 20,
-                fontWeight: FontWeight.bold,
-                color: AppColors.primary,
-              ),
-            ),
-            Text(
-              strings.companionMotto,
-              style: const TextStyle(fontSize: 14, color: Colors.grey),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Widget _buildCharacterStateBar() {
-    return Card(
-      elevation: 2,
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
-      child: Padding(
-        padding: const EdgeInsets.all(16),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
-              children: [
-                const Icon(Icons.animation, color: AppColors.primary),
-                const SizedBox(width: 8),
-                Text(
-                  widget.isArabic ? 'محاكي سلوك الشخصية (9 حالات):' : 'Character Behaviors Simulator (9 States):',
-                  style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 16),
-                ),
-              ],
-            ),
-            const SizedBox(height: 12),
-            Wrap(
-              spacing: 8,
-              runSpacing: 8,
-              children: CharacterState.values.map((s) {
-                final isSelected = _charCtrl.currentState == s;
-                return ChoiceChip(
-                  label: Text(
-                    widget.isArabic ? s.displayNameAr : s.displayNameEn,
-                    style: TextStyle(
-                      fontWeight: isSelected ? FontWeight.bold : FontWeight.normal,
-                      color: isSelected ? Colors.white : Colors.black87,
-                    ),
-                  ),
-                  selected: isSelected,
-                  selectedColor: AppColors.primary,
-                  onSelected: (val) {
-                    if (val) {
-                      _charCtrl.setState(s);
-                    }
-                  },
-                );
-              }).toList(),
-            ),
-          ],
-        ),
       ),
     );
   }
 
   Widget _buildLessonCard() {
     return Card(
-      elevation: 3,
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
       child: Padding(
         padding: const EdgeInsets.all(18),
         child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             Row(
               children: [
-                const Icon(Icons.menu_book, color: AppColors.primary),
-                const SizedBox(width: 8),
+                Container(
+                  width: 44,
+                  height: 44,
+                  decoration: BoxDecoration(
+                    color: AccessibleTheme.softSurface(context),
+                    borderRadius: BorderRadius.circular(14),
+                  ),
+                  child: Icon(
+                    Icons.science_rounded,
+                    color: AccessibleTheme.softSurfaceIcon(context),
+                  ),
+                ),
+                const SizedBox(width: 12),
                 Expanded(
                   child: Text(
-                    _currentLesson.title,
-                    style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
+                    widget.currentLesson.title,
+                    style: Theme.of(context).textTheme.titleLarge?.copyWith(
+                          fontWeight: FontWeight.w900,
+                        ),
                   ),
                 ),
-                IconButton(
-                  tooltip: strings.readScreen,
-                  icon: const Icon(Icons.document_scanner, color: AppColors.primary),
-                  onPressed: _handleReadScreen,
-                ),
+                const Icon(Icons.bookmark_border_rounded),
               ],
             ),
-            const Divider(height: 20),
-            Text(
-              _currentLesson.fullText,
-              style: const TextStyle(fontSize: 16, height: 1.7),
-            ),
+            const SizedBox(height: 14),
+            if (widget.currentLesson.fullText.isNotEmpty)
+              Text(
+                widget.currentLesson.fullText,
+                style: Theme.of(context).textTheme.bodyLarge,
+              )
+            else
+              Text(
+                _isArabic
+                    ? 'اختر ملفاً (PDF/صورة/نصي وغيرها) لبدء الشرح. لملفات Word/PowerPoint الأفضل تصديرها كـ PDF أو صورة واضحة.'
+                    : 'Pick a file (PDF/image/text and more) to get started. For Word/PowerPoint, exporting as PDF or a clear image works best.',
+                style: Theme.of(context).textTheme.bodyLarge,
+              ),
+            if (widget.currentLesson.fullText.isNotEmpty)
+              Align(
+                alignment: AlignmentDirectional.centerEnd,
+                child: TextButton.icon(
+                  onPressed: _clearRecognizedContent,
+                  icon: const Icon(Icons.delete_outline_rounded),
+                  label: Text(_isArabic
+                      ? 'مسح المحتوى المستخرج'
+                      : 'Clear extracted content'),
+                ),
+              ),
+            if (widget.currentLesson.blocks.isNotEmpty) ...[
+              const SizedBox(height: 12),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: widget.currentLesson.blocks.map((block) {
+                  final selected = _selectedText == block.text;
+                  final highContrast = AccessibleTheme.isHighContrast(context);
+                  return ActionChip(
+                    avatar: Icon(
+                      Icons.check_circle_outline_rounded,
+                      size: 18,
+                      color: highContrast
+                          ? AppColors.highContrastAccent
+                          : AppColors.primary,
+                    ),
+                    label: Text(block.text),
+                    backgroundColor: highContrast
+                        ? AppColors.highContrastSurface
+                        : (selected ? AppColors.paleBlue : Colors.white),
+                    side: highContrast
+                        ? const BorderSide(
+                            color: AppColors.highContrastAccent,
+                            width: 2,
+                          )
+                        : null,
+                    onPressed: () => setState(() {
+                      _selectedText = selected ? null : block.text;
+                    }),
+                  );
+                }).toList(),
+              ),
+            ],
             const SizedBox(height: 16),
+            TextField(
+              controller: _questionController,
+              textInputAction: TextInputAction.done,
+              onSubmitted: (_) => _askAboutLesson(),
+              decoration: InputDecoration(
+                hintText: _isArabic
+                    ? 'اكتب سؤالاً عن نص الدرس'
+                    : 'Ask a question about this lesson',
+                prefixIcon: const Icon(Icons.question_answer_outlined),
+              ),
+            ),
+            const SizedBox(height: 10),
             Wrap(
-              spacing: 12,
+              spacing: 10,
               runSpacing: 10,
               children: [
-                ElevatedButton.icon(
-                  onPressed: _handleExplainLesson,
-                  icon: const Icon(Icons.lightbulb_outline),
-                  label: Text(strings.explainText),
-                  style: ElevatedButton.styleFrom(
-                    backgroundColor: AppColors.primary,
-                    foregroundColor: Colors.white,
-                  ),
+                FilledButton.icon(
+                  onPressed: _isBusy || widget.currentLesson.fullText.isEmpty
+                      ? null
+                      : _explainLesson,
+                  icon: _isBusy
+                      ? const SizedBox(
+                          width: 18,
+                          height: 18,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      : const Icon(Icons.auto_awesome_rounded),
+                  label: Text(_isArabic ? 'اشرح لي' : 'Explain this'),
                 ),
-                ElevatedButton.icon(
-                  onPressed: _handleRequestHint,
-                  icon: const Icon(Icons.help_outline),
-                  label: Text(strings.giveHint),
-                  style: ElevatedButton.styleFrom(
-                    backgroundColor: AppColors.accent,
-                    foregroundColor: const Color(0xFF3E2723),
-                  ),
+                OutlinedButton.icon(
+                  onPressed: _isBusy || widget.currentLesson.fullText.isEmpty
+                      ? null
+                      : _requestHint,
+                  icon: const Icon(Icons.lightbulb_outline_rounded),
+                  label: Text(_isArabic ? 'تلميح' : 'Hint'),
+                ),
+                OutlinedButton.icon(
+                  onPressed: _isBusy || widget.currentLesson.fullText.isEmpty
+                      ? null
+                      : _askAboutLesson,
+                  icon: const Icon(Icons.question_answer_rounded),
+                  label: Text(_isArabic ? 'اسأل عن الدرس' : 'Ask about lesson'),
                 ),
               ],
             ),
@@ -427,57 +772,52 @@ class _CompanionDashboardScreenState extends State<CompanionDashboardScreen> {
     );
   }
 
-  Widget _buildPracticeSection() {
+  Widget _buildPracticeCard() {
     return Card(
-      elevation: 3,
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
       child: Padding(
         padding: const EdgeInsets.all(18),
         child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             Row(
               children: [
-                const Icon(Icons.quiz, color: AppColors.primary),
-                const SizedBox(width: 8),
-                Text(
-                  widget.isArabic ? 'تمرين سريع للتأكد من الفهم:' : 'Quick Practice Question:',
-                  style: const TextStyle(fontSize: 17, fontWeight: FontWeight.bold),
+                const Icon(Icons.quiz_rounded, color: AppColors.primary),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Text(
+                    _isArabic ? 'سؤال سريع' : 'Quick question',
+                    style: Theme.of(context).textTheme.titleLarge?.copyWith(
+                          fontWeight: FontWeight.w900,
+                        ),
+                  ),
                 ),
+                const Icon(Icons.stars_rounded, color: AppColors.accent),
               ],
             ),
             const SizedBox(height: 8),
             Text(
-              widget.isArabic
-                  ? 'سؤال: ما هي العملية التي يتحول فيها الماء إلى بخار يصعد للسماء؟'
-                  : 'Question: What is the process where water turns into vapor and rises?',
-              style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w600),
+              _isArabic
+                  ? 'ما العملية التي تحوّل الماء إلى بخار؟'
+                  : 'What process turns water into vapor?',
+              style: Theme.of(context).textTheme.bodyLarge,
             ),
-            const SizedBox(height: 14),
+            const SizedBox(height: 12),
             TextField(
-              controller: _answerCtrl,
+              controller: _answerController,
+              textInputAction: TextInputAction.done,
+              onSubmitted: (_) => _checkAnswer(),
               decoration: InputDecoration(
-                hintText: widget.isArabic ? 'اكتب إجابتك هنا (مثلاً: التبخر)...' : 'Type your answer here...',
-                border: OutlineInputBorder(borderRadius: BorderRadius.circular(14)),
-                filled: true,
-                fillColor: Colors.white,
+                hintText: _isArabic ? 'اكتب إجابتك هنا' : 'Type your answer',
+                prefixIcon: const Icon(Icons.edit_note_rounded),
               ),
             ),
-            const SizedBox(height: 14),
-            Row(
-              children: [
-                Expanded(
-                  child: ElevatedButton.icon(
-                    onPressed: _handleCheckAnswer,
-                    icon: const Icon(Icons.check_circle_outline),
-                    label: Text(widget.isArabic ? 'تحقق من إجابتي ⭐' : 'Check My Answer ⭐'),
-                    style: ElevatedButton.styleFrom(
-                      backgroundColor: AppColors.success,
-                      foregroundColor: Colors.white,
-                    ),
-                  ),
-                ),
-              ],
+            const SizedBox(height: 12),
+            FilledButton.icon(
+              onPressed: _isBusy || widget.currentLesson.fullText.isEmpty
+                  ? null
+                  : _checkAnswer,
+              icon: const Icon(Icons.check_circle_outline_rounded),
+              label: Text(_isArabic ? 'تحقّق من إجابتي' : 'Check my answer'),
             ),
           ],
         ),
@@ -485,50 +825,40 @@ class _CompanionDashboardScreenState extends State<CompanionDashboardScreen> {
     );
   }
 
-  Widget _buildFloatingToggleCard() {
-    return Container(
-      padding: const EdgeInsets.all(16),
-      decoration: BoxDecoration(
-        color: const Color(0xFFEDE7F6),
-        borderRadius: BorderRadius.circular(20),
-        border: Border.all(color: const Color(0xFF673AB7).withOpacity(0.4)),
-      ),
-      child: Row(
-        children: [
-          const Icon(Icons.layers, color: Color(0xFF673AB7), size: 30),
-          const SizedBox(width: 14),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  widget.isArabic ? 'تجربة الرفيق العائم (Floating Companion)' : 'Test Floating Companion Mode',
-                  style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 16),
-                ),
-                Text(
-                  widget.isArabic
-                      ? 'يمكنك سحب الشخصية وتحريكها فوق التطبيقات وطلب المساعدة في أي وقت.'
-                      : 'Drag character anywhere above windows and get help anytime.',
-                  style: const TextStyle(fontSize: 13, color: Colors.black87),
-                ),
-              ],
+  Widget _buildCharacterStates() {
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(18),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Text(
+              _isArabic
+                  ? 'ماذا يفعل ${widget.mascotName} الآن؟'
+                  : 'What is ${widget.mascotName} doing now?',
+              style: Theme.of(context).textTheme.titleMedium?.copyWith(
+                    fontWeight: FontWeight.w900,
+                  ),
             ),
-          ),
-          Switch(
-            value: _isFloatingMode,
-            activeColor: const Color(0xFF673AB7),
-            onChanged: (val) {
-              setState(() {
-                _isFloatingMode = val;
-              });
-              if (val) {
-                _charCtrl.speak(
-                  widget.isArabic ? 'أنا الآن أطفو معك! اسحبني لأي مكان تريد 🚀' : 'I am floating with you! Drag me anywhere 🚀',
+            const SizedBox(height: 10),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: CharacterState.values.map((state) {
+                final selected = widget.controller.currentState == state;
+                return ChoiceChip(
+                  label: Text(
+                    _isArabic ? state.displayNameAr : state.displayNameEn,
+                  ),
+                  selected: selected,
+                  onSelected: (value) {
+                    if (value) widget.controller.setState(state);
+                  },
                 );
-              }
-            },
-          ),
-        ],
+              }).toList(),
+            ),
+          ],
+        ),
       ),
     );
   }

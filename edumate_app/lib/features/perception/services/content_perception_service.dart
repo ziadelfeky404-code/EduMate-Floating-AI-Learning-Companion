@@ -1,45 +1,58 @@
+import 'dart:typed_data';
+
 import '../models/lesson_content.dart';
+import 'content_recognition_service.dart';
+import 'image_ocr_extractor.dart';
+import 'pdf_extractor.dart';
+import 'screen_region_capture.dart';
 
 class ContentPerceptionService {
-  bool _isContinuousRecordingActive = false;
+  final ContentRecognitionService _recognitionService;
 
-  /// Safety guardrail getter: EduMate strictly rejects passive background screen recording.
-  bool get isContinuousRecordingActive => _isContinuousRecordingActive;
+  ContentPerceptionService({ContentRecognitionService? recognitionService})
+      : _recognitionService = recognitionService ??
+            ContentRecognitionService(
+              pdfReader: SyncfusionPdfDocumentReader(),
+              imageRecognizer: TesseractImageTextRecognizer(),
+              screenCaptureProvider: createScreenRegionCaptureProvider(),
+            );
 
-  /// User-initiated screen capture and extraction.
-  /// Strictly requires user permission confirmation.
-  Future<LessonContent?> captureAndExtractScreenContent({
+  bool get isContinuousRecordingActive => false;
+  LessonContent? get currentLessonContent => _recognitionService.currentContent;
+  bool get canCaptureScreenRegion => _recognitionService.canCaptureScreenRegion;
+  bool get canReadAccessibleText => _recognitionService.canReadAccessibleText;
+
+  Future<LessonContent> extractPdf({
+    required String fileName,
+    required Uint8List bytes,
+  }) =>
+      _recognitionService.extractPdf(fileName: fileName, bytes: bytes);
+
+  Future<LessonContent> extractPlainText({
+    required String fileName,
+    required Uint8List bytes,
+  }) =>
+      _recognitionService.extractPlainText(fileName: fileName, bytes: bytes);
+
+  Future<LessonContent> extractImage({
+    required String fileName,
+    required Uint8List bytes,
+  }) =>
+      _recognitionService.recognizeImage(fileName: fileName, bytes: bytes);
+
+  Future<LessonContent> captureAndExtractScreenContent({
     required bool userExplicitConsentGranted,
-  }) async {
-    if (!userExplicitConsentGranted) {
-      throw StateError(
-        'Privacy Guardrail: Cannot capture screen without explicit user consent.',
+  }) =>
+      _recognitionService.captureScreenRegion(
+        userExplicitConsentGranted: userExplicitConsentGranted,
       );
-    }
 
-    // In a live OS environment:
-    // Android: Invokes MediaProjectionManager via MethodChannel for single-frame snapshot.
-    // Windows: Invokes Desktop Duplication / Graphics Capture API via C++ runner.
-    // Here we return a well-formed educational sample content representing scanned textbook text.
-    await Future.delayed(const Duration(milliseconds: 600));
+  Future<LessonContent> extractAccessibleText({
+    required bool userExplicitConsentGranted,
+  }) =>
+      _recognitionService.extractAccessibleText(
+        userExplicitConsentGranted: userExplicitConsentGranted,
+      );
 
-    return LessonContent.sample();
-  }
-
-  /// Extracts text from PDF educational documents
-  Future<LessonContent> extractFromPdfDocument(String pdfPath) async {
-    await Future.delayed(const Duration(milliseconds: 400));
-    return LessonContent(
-      title: 'كتاب القراءة المنهجي: درس النباتات',
-      fullText:
-          'تحتاج النباتات إلى ثلاثة أشياء أساسية للنمو: ضوء الشمس، والماء، والتربة الصالحة. تقوم الأوراق بصنع الغذاء في عملية تسمى البناء الضوئي.',
-      blocks: const [
-        LessonBlock(text: 'ضوء الشمس: يمد النبات بالطاقة اللازمة'),
-        LessonBlock(text: 'الماء: ينقل الأملاح من الجذور إلى الأوراق'),
-        LessonBlock(text: 'البناء الضوئي: عملية صنع الغذاء في الورقة الخضراء'),
-      ],
-      capturedAt: DateTime.now(),
-      isUserPermissionGranted: true,
-    );
-  }
+  void clearExtractedContent() => _recognitionService.clearContent();
 }
